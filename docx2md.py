@@ -767,7 +767,9 @@ def process_table_data(data, header_flags=None):
         trimmed_headers.append([str(row[i] or "") if i < len(row) else "" for i in keep])
 
     def clean_cell(s: str) -> str:
-        return remove_cjk_spaces(s.replace("\n", " "))
+        # 单元格里的段落/换行保留为 <br>：GFM 单元格不能跨行，md2docx 与
+        # mdviewer 都认行内 <br>，折成空格会把分段内容粘成一行
+        return remove_cjk_spaces(s.replace("\n", "<br>"))
 
     flat_headers = []
     for ci in range(len(keep)):
@@ -2234,23 +2236,17 @@ def parse_docx(path: str) -> list:
                 explicit_body=headings.is_explicit_body(para),
             ))
         else:
-            data = _extract_table_grid(elm, doc)
             header_flags = _table_header_flags(elm)
-            if _table_has_merge(elm):
-                # 合并单元格无法用 GFM 表达，保留原始网格写成 HTML。
-                # 表头只认 Word 的「重复标题行」标记，不按内容猜：
-                # 合并表头被拍平后列覆盖不全，猜出来的结果不可靠。
-                header_rows = 0
-                for flag in header_flags:
-                    if not flag:
-                        break
-                    header_rows += 1
-                if header_rows >= len(header_flags):
-                    header_rows = 0
-                html = _render_html_table(elm, doc, header_rows)
+            # 先决定输出形式：HTML 路径与 GFM 路径都会推进单元格里的自动编号，
+            # 两边都跑一遍会让编号重复递增（6.4.2 变成 6.4.3）
+            if _table_needs_html(elm):
+                # 只有合并单元格要整表写成 HTML；嵌套表格与单元格里的换行
+                # 在 GFM 路径里用行内 HTML（<table>、<br>）表达
+                html = _render_html_table(elm, doc, _table_header_rows(elm), numbering)
                 if html:
                     blocks.append(Block(type="html_table", html=html))
             else:
+                data = _extract_table_grid(elm, doc, numbering)
                 headers, rows = process_table_data(data, header_flags)
                 if headers and rows:
                     blocks.append(Block(type="table", headers=headers, rows=rows))
@@ -2844,7 +2840,7 @@ def _table_rows(tbl):
             yield tr
 
 
-def _extract_table_grid(tbl, doc=None) -> list:
+def _extract_table_grid(tbl, doc=None, numbering=None) -> list:
     """提取表格为二维网格，正确处理合并单元格"""
     grid = []
     vmerge_pending = {}
@@ -2877,7 +2873,7 @@ def _extract_table_grid(tbl, doc=None) -> list:
                     val = vm.get(qn('w:val'))
                     vmerge_state = "restart" if val == "restart" else "continue"
 
-            cell_text = _tc_text(tc, doc)
+            cell_text = _tc_text(tc, doc, numbering)
 
             if vmerge_state == "restart":
                 for i in range(grid_span):
@@ -2917,6 +2913,19 @@ def _table_grid_cols(tbl) -> int:
     return 0
 
 
+class _TableRef:
+    """只带 _element 的表格外壳
+
+    _table_rows/_table_header_flags 只认 tbl._element；嵌套表格是从 lxml
+    里取的 w:tbl，包一层就能复用同一套行遍历。
+    """
+
+    __slots__ = ('_element',)
+
+    def __init__(self, element):
+        self._element = element
+
+
 def _table_has_merge(tbl) -> bool:
     """表格里是否有横向或纵向合并单元格"""
     for tr in _table_rows(tbl):
@@ -2936,6 +2945,42 @@ def _table_has_merge(tbl) -> bool:
     return False
 
 
+def _para_hidden(p_element) -> bool:
+    """段落标记是否被设为隐藏文字
+
+    有的文档会把跨页表格里多余的编号段落整段隐藏（w:pPr/w:rPr/w:vanish），
+    但它们仍然参与 Word 的编号计数：隐藏段落占号、不显示。渲染时跳过文字、
+    照常推进编号，才能得到与 Word 一致的 6.4.1、6.4.2……
+    """
+    ppr = p_element.find(qn('w:pPr'))
+    if ppr is None:
+        return False
+    rpr = ppr.find(qn('w:rPr'))
+    if rpr is None:
+        return False
+    return _switch_on(rpr.find(qn('w:vanish')))
+
+
+def _table_needs_html(tbl) -> bool:
+    """是否需要整表输出成 HTML
+
+    只有合并单元格必须用 HTML 表达。嵌套表格不改变外层形式：外层照旧走
+    GFM，内层表格压成一行 HTML 塞进单元格（mdviewer 与 md2docx 都认）。
+    """
+    return _table_has_merge(tbl)
+
+
+def _table_header_rows(tbl) -> int:
+    """重复标题行占据的行数；整张表都标成标题行时按 0 处理"""
+    flags = _table_header_flags(tbl)
+    count = 0
+    for flag in flags:
+        if not flag:
+            break
+        count += 1
+    return 0 if count >= len(flags) else count
+
+
 # 单元格里由 docx2md 自己生成的行内标签（<sup>/<sub>/<u>）：转义之后要还原回来，
 # 否则 < 被转成 &lt;，Word 里就变成字面量 <sup>2</sup>
 _CELL_TAG_RE = re.compile(r'&lt;(/?)(sup|sub|u|b|i|strong|em)&gt;')
@@ -2949,12 +2994,17 @@ def _html_escape_cell(text: str) -> str:
     return text.replace('\n', '<br>')
 
 
-def _render_html_table(tbl, doc, header_rows: int = 0) -> str:
-    """把带合并单元格的表格写成 HTML
+def _render_html_table(tbl, doc, header_rows: int = 0, numbering=None,
+                       compact: bool = False) -> str:
+    """把带合并单元格/嵌套表格的表格写成 HTML
 
     不复用 _extract_table_grid：那里会把 rowspan 的续行文字补进每一行、
     把 colspan 拆成空格子，正好丢掉 HTML 需要的合并信息。这里按原始
-    w:tc 顺序摆放，保留 gridSpan / vMerge。
+    w:tc 顺序摆放，保留 gridSpan / vMerge；单元格里的嵌套表格会递归渲染成
+    内层 <table>。
+
+    compact=True 时整张表拼成一行（不带换行）：它要作为 GFM 表格的一个
+    单元格，换行会把外层表格的行截断。
     """
     rows = []
     for tr in _table_rows(tbl):
@@ -2974,11 +3024,13 @@ def _render_html_table(tbl, doc, header_rows: int = 0) -> str:
                 vm = tcpr.find(qn('w:vMerge'))
                 if vm is not None:
                     vstate = 'restart' if vm.get(qn('w:val')) == 'restart' else 'continue'
+            nested = []
             cells.append({
                 'col': col,
                 'span': span,
                 'v': vstate,
-                'text': _tc_text(tc, doc),
+                'text': _tc_text(tc, doc, numbering, nested),
+                'nested': nested,
                 'rowspan': 1,
             })
             col += span
@@ -3015,10 +3067,15 @@ def _render_html_table(tbl, doc, header_rows: int = 0) -> str:
             if cell['span'] > 1:
                 attrs += f' colspan="{cell["span"]}"'
             text = _html_escape_cell(cell['text'])
+            for ti, sub in enumerate(cell['nested']):
+                text = text.replace(
+                    f"\x00NT{ti}\x00",
+                    _render_html_table(sub, doc, _table_header_rows(sub),
+                                       numbering, compact=compact))
             lines.append(f'<{tag}{attrs}>{text}</{tag}>')
         lines.append('</tr>')
     lines.append('</table>')
-    return '\n'.join(lines)
+    return ''.join(lines) if compact else '\n'.join(lines)
 
 
 def _table_header_flags(tbl) -> list:
@@ -3034,22 +3091,41 @@ def _table_header_flags(tbl) -> list:
     return flags
 
 
-def _tc_text(tc_element, doc=None) -> str:
+class _ParaRef:
+    """只带 _element 的段落外壳
+
+    NumberingResolver 的方法只用到 _element，表格单元格里的 w:p 不是
+    python-docx 的 Paragraph 对象，包一层就能复用同一套编号计算。
+    """
+
+    __slots__ = ('_element',)
+
+    def __init__(self, element):
+        self._element = element
+
+
+def _tc_text(tc_element, doc=None, numbering=None, nested_tables=None) -> str:
     """提取 tc 元素的文本（含公式的 LaTeX 形式与超链接）
 
-    段落与 w:br 保留为换行：HTML 表格输出要据此写 <br>，GFM 表格那条
-    路径会用 _cell_texts()/clean_cell() 把换行折成空格。
+    段落与 w:br 保留为换行：HTML 表格输出写 <br>，GFM 表格的 clean_cell()
+    也会把换行转成 <br>，不会被折成空格丢掉。
+    nested_tables 传入列表时，嵌套表格先记下元素、单元格里只留占位符，
+    由 _render_html_table() 转义完文字后再换成真正的 <table>（否则 <table>
+    会被当成文字转义）；传 None 时说明外层是 GFM 表格，内层表格直接压成
+    一行 HTML 插进单元格。
     """
     parts = []
-    _collect_cell_text(tc_element, doc, parts)
+    _collect_cell_text(tc_element, doc, parts, numbering, nested_tables)
     return "".join(parts).strip("\n")
 
 
-def _collect_cell_text(parent, doc, parts):
+def _collect_cell_text(parent, doc, parts, numbering=None, nested_tables=None):
     """递归收集单元格里的内容
 
     单元格里的超链接要跟正文里一样转成 Markdown 链接：
     只抽 w:t 能拿到文字，链接地址会丢（表格里的参考链接、文献列表很常见）。
+    带编号的段落要补上 Word 自动编号（表格里的 6.4.2、(1)(2) 只在
+    numbering.xml 里，文字里没有）；隐藏段落只推进编号，不输出文字。
     """
     children = list(parent)
     i = 0
@@ -3070,7 +3146,7 @@ def _collect_cell_text(parent, doc, parts):
         elif tag == qn('w:hyperlink'):
             url = _hyperlink_target(child, doc)
             inner = []
-            _collect_cell_text(child, doc, inner)
+            _collect_cell_text(child, doc, inner, numbering, nested_tables)
             text = "".join(inner)
             if text:
                 parts.append(f"[{text}]({url})" if url else text)
@@ -3082,13 +3158,14 @@ def _collect_cell_text(parent, doc, parts):
             else:
                 url = _hyperlink_in_instr(instr)
                 inner = []
-                _collect_cell_text(child, doc, inner)
+                _collect_cell_text(child, doc, inner, numbering, nested_tables)
                 text = "".join(inner)
                 if text:
                     parts.append(f"[{text}]({url})" if url else text)
         elif tag in _INLINE_CONTAINER_TAGS:
             content = child.find(qn('w:sdtContent'))
-            _collect_cell_text(content if content is not None else child, doc, parts)
+            _collect_cell_text(content if content is not None else child, doc,
+                               parts, numbering, nested_tables)
         elif tag in (_m('oMath'), _m('oMathPara')):
             parts.append(_render_cell_math(child))
         elif tag in (qn('w:drawing'), qn('w:pict'), qn('w:object')):
@@ -3101,13 +3178,44 @@ def _collect_cell_text(parent, doc, parts):
                 canvas = _canvas_image_segments(branch, doc)
                 parts.append("".join(s.text for s in canvas) if canvas is not None
                              else _drawing_text(branch, doc))
+        elif tag == qn('w:tbl'):
+            # 嵌套表格不能拍平成文字：渲染成 HTML <table> 塞进外层单元格
+            nested_tbl = _TableRef(child)
+            if nested_tables is not None:
+                # 外层走 HTML：先占位，等文字转义完再换成 <table>
+                token = f"\x00NT{len(nested_tables)}\x00"
+                nested_tables.append(nested_tbl)
+                parts.append(token)
+            else:
+                # 外层走 GFM：单元格不能跨行，内层表格压成一行 HTML
+                parts.append(_render_html_table(
+                    nested_tbl, doc, _table_header_rows(nested_tbl),
+                    numbering, compact=True))
+                parts.append("\n")
         elif tag == qn('w:p'):
-            # 单元格里的多个段落用换行分隔（HTML 表格会写成 <br>）
-            _collect_cell_text(child, doc, parts)
-            parts.append("\n")
+            prefix = ""
+            if numbering is not None:
+                # 隐藏段落也要调用一次，让编号计数与 Word 一致
+                prefix = numbering.prefix_for(_ParaRef(child))
+            if _para_hidden(child) and not _para_has_content(child):
+                # 只有隐藏的空段落才整段跳过（Word 里它只占编号不显示）；
+                # 段落标记隐藏但正文可见的段落照常输出文字
+                i += 1
+                continue
+            inner = []
+            _collect_cell_text(child, doc, inner, numbering, nested_tables)
+            text = "".join(inner)
+            if text.strip():
+                parts.append(prefix + text)
+                # 单元格里的多个段落用换行分隔（两条渲染路径都会写成 <br>）
+                parts.append("\n")
+            elif prefix:
+                # 只有编号没有文字的单元格（如序号列）：别在 </td> 前留空格
+                parts.append(prefix.rstrip())
+                parts.append("\n")
         else:
-            # 段落、行、单元格、嵌套表格等容器继续往下找
-            _collect_cell_text(child, doc, parts)
+            # 段落、行、单元格等容器继续往下找
+            _collect_cell_text(child, doc, parts, numbering, nested_tables)
         i += 1
 
 

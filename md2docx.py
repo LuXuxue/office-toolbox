@@ -138,7 +138,9 @@ def _add_formatted_text(para, text):
 
 def _add_html_segment(para, text):
     """写入公式以外的文本，识别 <br>、<sup>、<sub> 等行内 HTML 标签"""
-    # 公式已经在上一步切走，这里的 \X 都是正文里的字面记号，先保护起来
+    # 公式已经在上一步切走，这里只剩正文；先把手写的表格拍平成文字行
+    text = _flatten_inline_tables(text)
+    # 文本里的 \X 都是正文里的字面记号，先保护起来
     text = _protect_escapes(text)
     pos = 0
     for m in _HTML_INLINE_RE.finditer(text):
@@ -235,6 +237,36 @@ _HTML_INLINE_RE = re.compile(
     r'colgroup|col|ul|ol|li|blockquote|h[1-6])\b[^<>]*>)',
     re.IGNORECASE | re.DOTALL,
 )
+
+
+def _flatten_inline_tables(text):
+    """把行内 <table>…</table> 拍平成 <br> 分隔的文字行
+
+    docx2md 在外层 GFM 表格的单元格里用一行 HTML 表示嵌套表格（Markdown
+    表格没法在单元格里放块级结构）。Word 里不再嵌真正的表格，所以这里按行
+    拆开：行尾换行、单元格之间留空格，其余结构标签交给 _HTML_INLINE_RE 的
+    skip 分支丢掉。代码段里的示例保持字面量。
+    """
+    if '<table' not in text.lower():
+        return text
+    parts = re.split(r'(`[^`]*`)', text)
+    for i in range(0, len(parts), 2):
+        if '<table' not in parts[i].lower():
+            continue
+        chunk = re.sub(r'</t[dh]\s*>', ' ', parts[i], flags=re.IGNORECASE)
+        chunk = re.sub(r'</tr\s*>', '<br>', chunk, flags=re.IGNORECASE)
+        chunk = re.sub(r'[ \t]*<br\s*/?>', '<br>', chunk, flags=re.IGNORECASE)
+        chunk = re.sub(r'(?:<br\s*/?>\s*){2,}', '<br>', chunk, flags=re.IGNORECASE)
+        # 最后一行的 </tr> 紧挨 </table>，别再留一行空行
+        chunk = re.sub(r'(?:<br\s*/?>)+(?=\s*</table\s*>)', '', chunk,
+                       flags=re.IGNORECASE)
+        chunk = re.sub(r'(?:<br\s*/?>)+$', '', chunk, flags=re.IGNORECASE)
+        parts[i] = chunk
+    return ''.join(parts)
+
+
+# 表格的开/闭标签：用来给内联 <table> 找配对的闭合标签
+_INLINE_TABLE_TAG_RE = re.compile(r'</?table\b[^>]*>', re.IGNORECASE)
 
 
 # 转换过程中的上下文：md 所在目录（解析相对图片路径）与版心宽度（大图缩放）
@@ -548,6 +580,8 @@ class _HtmlTableParser(HTMLParser):
 
     单元格内容保留行内标签的原文（<br>、<sup>、<sub>…），后面统一按
     行内 HTML 处理；convert_charrefs=True 会把 &lt; &gt; &amp; 还原成字符。
+    嵌套表格不展开成外层行/单元格：内层 <table> 原样留在单元格文字里，
+    由 _fill_table_cell 还原成真正的嵌套表格。
     """
 
     def __init__(self):
@@ -561,9 +595,18 @@ class _HtmlTableParser(HTMLParser):
     def handle_starttag(self, tag, attrs):
         tag = tag.lower()
         if tag == 'table':
+            if self._depth >= 1 and self._cell is not None:
+                # 内层 <table> 原样留在单元格文字里，_fill_table_cell 再把它
+                # 还原成真正的嵌套表格；展开成外层行/单元格会截断外层结构
+                self._parts.append(self.get_starttag_text() or '<table>')
             self._depth += 1
             return
         if self._depth == 0:
+            return
+        if self._depth > 1:
+            # 内层表格的标签全部原样保留，内容与文字交给嵌套表格那条路径
+            if self._cell is not None:
+                self._parts.append(self.get_starttag_text() or '')
             return
         if tag == 'tr':
             self._end_row()
@@ -586,16 +629,26 @@ class _HtmlTableParser(HTMLParser):
             self._parts.append(self.get_starttag_text() or '')
 
     def handle_startendtag(self, tag, attrs):
-        if self._depth and self._cell is not None:
-            self._parts.append(self.get_starttag_text() or '<%s/>' % tag)
+        tag = tag.lower()
+        if not self._depth or self._cell is None:
+            return
+        self._parts.append(self.get_starttag_text() or '<%s/>' % tag)
 
     def handle_endtag(self, tag):
         tag = tag.lower()
         if tag == 'table':
             if self._depth:
                 self._depth -= 1
+            # 内层 </table> 同样原样保留（此时 depth 已回到外层及以上）
+            if self._depth >= 1 and self._cell is not None:
+                self._parts.append('</table>')
             return
         if self._depth == 0:
+            return
+        if self._depth > 1:
+            # 内层表格的 td/tr 不能结束外层的单元格/行，标签原样保留
+            if self._cell is not None:
+                self._parts.append('</%s>' % tag)
             return
         if tag in ('td', 'th'):
             self._end_cell()
@@ -619,6 +672,9 @@ class _HtmlTableParser(HTMLParser):
         # HTML 里源码换行只是空白；<br> 已经在 parts 里，不会被压掉
         text = re.sub(r'[ \t\r\n\f\v]+', ' ', text).strip()
         text = text.replace('\xa0', ' ')
+        # 嵌套表格会同时带来外层的 <br> 与内层的换行，合并掉重复的 <br>
+        text = re.sub(r'\s*<br\s*/?>\s*', '<br>', text, flags=re.IGNORECASE)
+        text = re.sub(r'(?:<br>)+', '<br>', text, flags=re.IGNORECASE)
         rowspan, colspan, header = self._cell
         self._row.append(_HtmlCell(text, rowspan, colspan, header))
         self._cell = None
@@ -687,19 +743,88 @@ def _set_table_cell_no_spacing(para):
         fmt.line_spacing = 1.0
 
 
+def _split_inline_tables(text):
+    """把文本拆成「普通文字」与「内联 <table>」片段
+
+    docx2md 在外层 GFM 表格的单元格里用一行 HTML 表示嵌套表格。这里按出现
+    顺序拆开（内层再嵌套也按配对计数），好让调用方在原位置插入真正的 Word
+    表格；配不上闭合标签的 <table> 当作普通文字。
+    """
+    segments = []
+    pos = 0
+    for m in re.finditer(r'<table\b', text, re.IGNORECASE):
+        if m.start() < pos:
+            continue
+        depth = 0
+        end = None
+        for t in _INLINE_TABLE_TAG_RE.finditer(text, m.start()):
+            if t.group(0).startswith('</'):
+                depth -= 1
+                if depth == 0:
+                    end = t.end()
+                    break
+            else:
+                depth += 1
+        if end is None:
+            break
+        if m.start() > pos:
+            segments.append(('text', text[pos:m.start()]))
+        segments.append(('table', text[m.start():end]))
+        pos = end
+    if pos < len(text):
+        segments.append(('text', text[pos:]))
+    return segments
+
+
 def _fill_table_cell(cell, text, header=False):
-    """把单元格内容写进已经合并好的 Word 单元格"""
+    """把单元格内容写进已经合并好的 Word 单元格
+
+    单元格里带内联 <table> 时（docx2md 对嵌套表格的输出），把它还原成真正
+    的嵌套表格：OOXML 允许 w:tc 里再放 w:tbl，表格前后的文字各占一个段落。
+    """
     # 合并单元格会把被合并格里的空段落一起带进来，只保留第一个
     for para in list(cell.paragraphs)[1:]:
         para._p.getparent().remove(para._p)
     para = cell.paragraphs[0]
     _set_table_cell_no_spacing(para)
-    if text:
+
+    segments = _split_inline_tables(text) if text else []
+    if any(kind == 'table' for kind, _ in segments):
+        after_table = False
+        for kind, chunk in segments:
+            if kind == 'table':
+                _add_html_table(cell, chunk, nested=True)
+                # add_table 会在表格后面补一个空段落，后续文字写进这一段
+                para = cell.paragraphs[-1]
+                _set_table_cell_no_spacing(para)
+                after_table = True
+                continue
+            chunk = chunk.strip()
+            if after_table:
+                # 表格后面的文字常以 <br> 开头（docx2md 的分段标记），
+                # 表格本身已经换行了，别再留一行空白
+                chunk = re.sub(r'^(?:<br\s*/?>)+', '', chunk,
+                               flags=re.IGNORECASE).strip()
+            if not chunk:
+                continue
+            # 表格前的文字常以 <br> 结尾（docx2md 用它分隔段落），
+            # 直接在段落末尾留一个换行会多出一行空白
+            chunk = re.sub(r'(?:<br\s*/?>)+$', '', chunk, flags=re.IGNORECASE)
+            if not chunk:
+                continue
+            if para.runs or para._p.find(qn('w:hyperlink')) is not None:
+                para = cell.add_paragraph()
+                _set_table_cell_no_spacing(para)
+            _add_formatted_text(para, chunk)
+            after_table = False
+    elif text:
         _add_formatted_text(para, text)
+
     if header:
         # 链接文字的 run 在 w:hyperlink 里，要走 _iter_runs
-        for run in _iter_runs(para):
-            run.bold = True
+        for p in cell.paragraphs:
+            for run in _iter_runs(p):
+                run.bold = True
 
 
 def _mark_header_row(table, index):
@@ -714,8 +839,26 @@ def _mark_header_row(table, index):
         trpr.append(OxmlElement('w:tblHeader'))
 
 
-def _add_html_table(doc, html):
-    """把一段 HTML 表格写成 Word 表格；没有可识别的行时返回 None"""
+def _fit_nested_table(table):
+    """让嵌套表格撑满所在单元格
+
+    python-docx 建表时把 tblW 写成固定值（单元格宽度未知时只有 1 英寸），
+    嵌套表格会缩成窄条。改成 100% 宽度并交给 Word 自动排版，列宽按原
+    gridCol 的比例分配。
+    """
+    tblW = table._tbl.tblPr.find(qn('w:tblW'))
+    if tblW is not None:
+        tblW.set(qn('w:type'), 'pct')
+        tblW.set(qn('w:w'), '5000')
+    table.autofit = True
+
+
+def _add_html_table(container, html, nested=False):
+    """把一段 HTML 表格写成 Word 表格；没有可识别的行时返回 None
+
+    container 既可以是 Document，也可以是表格单元格：单元格里的表格就是
+    嵌套表格，宽度按所在单元格处理。
+    """
     parser = _HtmlTableParser()
     parser.feed(html)
     parser.close()
@@ -727,8 +870,10 @@ def _add_html_table(doc, html):
     if not nrows or not ncols:
         return None
 
-    table = doc.add_table(rows=nrows, cols=ncols)
+    table = container.add_table(rows=nrows, cols=ncols)
     table.style = 'Table Grid'
+    if nested:
+        _fit_nested_table(table)
 
     for r, c, cell, rs, cs, owned in placements:
         target = table.cell(r, c)
@@ -746,12 +891,20 @@ def _add_html_table(doc, html):
 
 
 def _collect_html_table(lines, start):
-    """从 start 行起收集到 </table> 为止；找不到闭合标签时返回 (None, start)"""
+    """从 start 行起收集到最外层 </table> 为止
+
+    表格里允许嵌套 <table>，只看第一处 </table> 会把外层表格提前截断，
+    后面的行就变成普通正文；这里按出现次数配对。
+    """
     parts = []
+    depth = 0
     i = start
     while i < len(lines):
-        parts.append(lines[i].rstrip('\n'))
-        if re.search(r'</table\s*>', lines[i], re.IGNORECASE):
+        line = lines[i].rstrip('\n')
+        parts.append(line)
+        depth += len(re.findall(r'<table\b', line, re.IGNORECASE))
+        depth -= len(re.findall(r'</table\s*>', line, re.IGNORECASE))
+        if depth <= 0:
             return '\n'.join(parts), i + 1
         i += 1
     return None, start
@@ -2202,21 +2355,13 @@ def convert(md_path, heading_numbering=False):
                 table.style = 'Table Grid'
 
                 for j, h in enumerate(headers):
-                    cell = table.rows[0].cells[j]
-                    cell_para = cell.paragraphs[0]
-                    _set_table_cell_no_spacing(cell_para)
-                    _add_formatted_text(cell_para, h)
-                    # 链接文字的 run 在 w:hyperlink 里，只遍历 para.runs 会漏掉
-                    for run in _iter_runs(cell_para):
-                        run.bold = True
+                    _fill_table_cell(table.rows[0].cells[j], h, header=True)
 
                 for r_idx, row in enumerate(rows):
                     for c_idx, cell_text in enumerate(row):
                         if c_idx < num_cols:
-                            cell = table.rows[r_idx + 1].cells[c_idx]
-                            cell_para = cell.paragraphs[0]
-                            _set_table_cell_no_spacing(cell_para)
-                            _add_formatted_text(cell_para, cell_text)
+                            _fill_table_cell(table.rows[r_idx + 1].cells[c_idx],
+                                             cell_text)
 
                 # 首行是表头：打上「重复标题行」，docx2md 回读时才能认成表头
                 _mark_header_row(table, 0)

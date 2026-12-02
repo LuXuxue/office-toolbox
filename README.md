@@ -231,7 +231,7 @@ python normalize_docx.py path/to/file.docx
 ## 已知限制
 
 - `docx2md.py` 只处理正文，不提取页眉页脚、脚注尾注与书签；图片只导出正文里的图片。
-- 含合并单元格的表格会整体输出为 HTML（普通表格仍是 GFM），嵌套表格会被拍平。
+- 只有含合并单元格的表格会整体输出为 HTML；没有合并单元格的表格（即使单元格里嵌着另一张表）仍是 GFM，嵌套表格压成一行内联 `<table>` 写进单元格，`md2docx.py` 回写时会把它还原成真正的嵌套表格（`w:tc` 里再放 `w:tbl`）。普通 GFM 表格单元格里的段落换行写成 `<br>`，不再折成空格。
 - `md2docx.py` 使用 python-docx 默认页面设置，不继承原 docx 的版式；图片按行内方式插入。
 - `md2docx.py` 的公式转换只覆盖 `docx2md.py` 输出的 LaTeX 子集，解析不了时退回 LaTeX 原文。
 - `pptx2md.py` 只读 `.pptx` / `.pptm`，不保留版式、动画与母版；OLE 对象只导出预览图。

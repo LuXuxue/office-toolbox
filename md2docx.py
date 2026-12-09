@@ -11,8 +11,8 @@
 公式（$$…$$ / $…$）会写成可编辑的 Word 公式而非纯文本。
 
 样式与 normalize_docx 一致：主题字体标题黑体/正文宋体、正文小四 1.5 倍
-行距、标题 1 小三且段前分页、8/9 级图表标题居中；加 -n 时再给标题套上
-多级自动编号。
+行距、标题 1 小三且段前分页、8/9 级图表标题居中；页面为 A4；加 -n 时再给
+标题套上多级自动编号。
 
 依赖:
     pip install python-docx
@@ -33,7 +33,7 @@ from docx.opc.packuri import PackURI
 from docx.oxml.ns import qn
 from docx.oxml.shape import CT_Inline
 from docx.parts.image import ImagePart
-from docx.shared import Emu, Inches, Pt, RGBColor
+from docx.shared import Emu, Inches, Mm, Pt, RGBColor
 from docx.oxml import OxmlElement
 
 
@@ -2086,6 +2086,10 @@ def convert(md_path, heading_numbering=False):
         lines = f.readlines()
 
     doc = Document()
+    # python-docx 默认模板是 Letter，这里统一改成 A4（210×297 mm）
+    sec = doc.sections[0]
+    sec.page_width = Mm(210)
+    sec.page_height = Mm(297)
     _link_default_fonts_to_theme(doc)
     # 正文小四 1.5 倍行距、标题黑体加粗、1 级段前分页、图表标题居中：
     # 与 normalize_docx 的样式设置保持一致

@@ -11,7 +11,7 @@
 公式（$$…$$ / $…$）会写成可编辑的 Word 公式而非纯文本。
 
 样式与 normalize_docx 一致：主题字体标题黑体/正文宋体、正文小四 1.5 倍
-行距、标题 1 小三且段前分页、8/9 级图表标题居中；页面为 A4；加 -n 时再给
+行距、标题 1 小三且段前不分页、8/9 级图表标题居中；页面为 A4；加 -n 时再给
 标题套上多级自动编号。
 
 依赖:
@@ -914,7 +914,7 @@ def _collect_html_table(lines, start):
 # 样式格式（与 normalize_docx 一致）
 #
 # python-docx 的默认模板里 Heading 1 是蓝色大字、正文是五号单倍行距。
-# 这里把主题字体、字号行距、段前分页与图表标题居中统一成 normalize_docx
+# 这里把主题字体、字号行距、标题 1 取消段前分页与图表标题居中统一成 normalize_docx
 # 的设置，md → docx 出来的文档不必再跑一遍 normalize_docx 也是同样的版式。
 # ══════════════════════════════════════════════════════════════════
 
@@ -1058,7 +1058,7 @@ def _apply_style_formatting(doc):
     """按 normalize_docx 的规则设置正文与 1~9 级标题的样式
 
     - 正文：小四、1.5 倍行距
-    - 标题 1：小三、1.5 倍行距、段前分页、加粗、段前段后为 0
+    - 标题 1：小三、1.5 倍行距、段前不分页、加粗、段前段后为 0
     - 标题 2~7：小四、1.5 倍行距、加粗、段前段后为 0
     - 标题 8~9：小四、1.5 倍行距、加粗、居中、段前段后为 0
     - 无间隔：五号、单倍行距
@@ -1071,7 +1071,8 @@ def _apply_style_formatting(doc):
 
     h1 = _find_style(doc, ['Heading 1', '标题 1', '1级标题'], 'Heading1')
     if h1 is not None:
-        _set_style_format(h1, _SZ_XIAO3, _LINE_1_5, page_break=True,
+        # 标题 1 不再段前分页，与正文连续排版
+        _set_style_format(h1, _SZ_XIAO3, _LINE_1_5, page_break=False,
                           major=True, bold=True, zero_spacing=True,
                           no_italic=True)
 
@@ -2091,7 +2092,7 @@ def convert(md_path, heading_numbering=False):
     sec.page_width = Mm(210)
     sec.page_height = Mm(297)
     _link_default_fonts_to_theme(doc)
-    # 正文小四 1.5 倍行距、标题黑体加粗、1 级段前分页、图表标题居中：
+    # 正文小四 1.5 倍行距、标题黑体加粗、1 级段前不分页、图表标题居中：
     # 与 normalize_docx 的样式设置保持一致
     _apply_style_formatting(doc)
     _cancel_style_color_overrides(doc)

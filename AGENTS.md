@@ -172,6 +172,10 @@ Word 里的链接地址不一定在 `w:t` 旁边。抽文字只能拿到链接�
 
 用「分节符」结束封面/目录那一节时，Word 把 `w:sectPr` 放进最后一个段落的 `w:pPr`，那个段落标记常带着「标题 1」样式（继承编号）。它没有文字，**Word 不把它算进编号序列**：正文第一个一级标题仍是「1」。判据见 `NumberingResolver._is_empty_section_break()`：带 `w:sectPr` 且没有可见内容才跳过。不带分节符的空标题段落 Word 照样占号，别按「空段落一律不占号」改。
 
+### 20.1 `startOverride` 只在 numId 第一次出现时重开一次
+
+整章标题改用另一个 `numId`（`w:num` 指向同一个 `abstractNum`，把所有级别写满 `w:lvlOverride`/`w:startOverride`，Word 里用格式刷或「设置起始值」后常见）时，**别按「首次用到本级就重开」处理**：Word 实际只在这个 numId 第一次出现的那一级重开一次，更浅的上层继续沿用同一份 abstractNum 的计数。逐级重开会让续写的编号打回 1——某可研报告里「5.4 建设管理方案」变成「5.1」、「6 项目运营方案」变成「1」，后面整本偏移 5。判据见 `NumberingResolver._next_value()` 的 `_override_used`（按 numId 记，不按 `(numId, ilvl)`）；只有从 0 级重开时才把更深各级一起归零。验证时可以用 Word COM 读 `Range.ListFormat.ListString` 对照，别只看缩进。
+
 ### 21. `image-moss.py` 的 ComfyUI 接线
 
 - **`comfy.cli_args` 不会自动解析命令行**：脚本不经过 `main.py`，`args` 全是默认值。`--use-ck-attention` / `--fast-disk` 要在 **`import nodes`（进而 import `comfy.model_management`、`comfy.ldm.modules.attention`）之前**直接写 `comfy.cli_args.args.use_ck_attention` / `args.fast_disk`；attention 后端是 import 时绑定的，晚设无效。跑起来会打印实际绑定的 `optimized_attention.__name__`，正常应为 `attention_comfy_kitchen_int8`。

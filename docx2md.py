@@ -1148,7 +1148,7 @@ class NumberingResolver:
         self._pstyle_map = {}      # 样式名/styleId -> (numId, ilvl)
         self._counters = {}        # 编号定义 -> {ilvl: 当前值}
         self._context = {}         # (编号定义, ilvl) -> 上级编号快照，用于判断重号
-        self._override_used = set()  # 已按 startOverride 重开过的 (numId, ilvl)
+        self._override_used = set()  # 已按 startOverride 重开过的 numId（Word 只重开一次）
         self._style_cache = {}     # styleId -> (numId, ilvl)
         self._def_cache = {}       # numId -> (编号定义, 级别定义)
         self._loaded = False
@@ -1429,16 +1429,28 @@ class NumberingResolver:
         # 上级编号变了说明换了父级，本级要重新从起始值开始
         depth = self._restart_at(num_id, levels, ilvl)
         context = tuple(counters.get(lv) for lv in range(depth))
-        # startOverride 是 Word「设置起始值」的痕迹：带覆盖的 numId 首次用到本级时在此重开
-        override_key = (num_id, ilvl)
-        fresh_override = (override_key in self._start_override
-                          and override_key not in self._override_used)
+        # startOverride 是 Word「设置起始值」的痕迹。实测 Word 只在这个 numId 第一次
+        # 出现时重开一次，重开的就是那一级：更浅的上层继续沿用同一个 abstractNum
+        # 的计数（同一份列表换了个 numId 接着写）。按级各重开一次会把续写的编号打回
+        # 起始值，正文里就出现「5.4 建设管理方案」变成「5.1」、「6 项目运营方案」
+        # 变成「1」这类不规律的编号重置。
+        fresh_override = False
+        if num_id not in self._override_used:
+            self._override_used.add(num_id)
+            if (num_id, ilvl) in self._start_override:
+                fresh_override = True
+                # 从 0 级重开（Word 里「重新开始编号」的典型情形）时更深的各级
+                # 也一起归零；从深级起用的 numId 只是换个号接着写，不动更深的级
+                if ilvl == 0:
+                    for lv in range(1, (max(levels) if levels else 1) + 1):
+                        if (num_id, lv) in self._start_override:
+                            counters.pop(lv, None)
+                            self._context.pop((key, lv), None)
         if current is None or fresh_override or self._context.get((key, ilvl)) != context:
             counters[ilvl] = start
         else:
             counters[ilvl] = current + 1
         self._context[(key, ilvl)] = context
-        self._override_used.add(override_key)
         return counters[ilvl]
 
     def _render_lvl_text(self, text, num_id, levels, ilvl):

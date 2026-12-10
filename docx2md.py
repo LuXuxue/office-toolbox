@@ -633,6 +633,10 @@ def merge_consecutive_tables(blocks) -> list:
 _CODE_PATTERN = re.compile(r'[A-Za-z]{2}\d{3,}')
 # 单元格内容形如 11km、100%、≥80、2.5：出现这类值就说明该行是数据行而不是表头
 _VALUE_CELL_RE = re.compile(r'^[≈≥≤<>＜＞约近]?\s*\d[\d,. ]*\s*[^\d\s]{0,4}$')
+# 序号列的表头：这一列下面排的是「1、2、一、二」这类序号，不是表头第二层
+_SERIAL_HEADER_RE = re.compile(r'^(?:序号|序次|项次|编号|项目号|no\.?|#)$', re.IGNORECASE)
+# 裸序号：阿拉伯数字或中文数字，允许结尾的「.」「、」
+_ORDINAL_RE = re.compile(r'^(?:\d{1,3}|[一二三四五六七八九十百千]{1,4})[.、]?$')
 
 
 def _cell_texts(row) -> list:
@@ -698,6 +702,39 @@ def _header_covers_data(header_rows, data_rows) -> bool:
     return used_columns(data_rows) <= used_columns(header_rows)
 
 
+def _is_group_row(row, header_row) -> bool:
+    """判断某行是不是紧贴表头的分组行（「一 | 商务」）
+
+    序号列的表头写着「序号/编号/No.」时，该列下面排的是序号；表头的第二层
+    不会在这一列写一个裸序号。其余格子留空、只有少数几格有字，也符合分组行
+    的排版（整行合并的分组行走 HTML 路径，不会进到这里）。
+    """
+    if not row or not header_row:
+        return False
+    head_first = _cell_texts(header_row)[0]
+    if not _SERIAL_HEADER_RE.match(head_first):
+        return False
+    cells = _cell_texts(row)
+    if not _ORDINAL_RE.match(cells[0]):
+        return False
+    return "" in cells
+
+
+def _trim_header_rows(data, count) -> int:
+    """把贴着表头的「分组行」退回数据行
+
+    答疑/报告类表格常用「一 | 商务」「二 | 设计」这样的分组行分隔章节。它
+    贴着表头、不含数字、文字也短，按内容会被当成第二行表头：拍平后分组名
+    被粘进表头（「序号 一」），分组行本身也从数据里消失。序号列（表头写着
+    「序号/编号/No.」的那一列）下面出现裸序号，就说明这一行是数据分组，
+    不是表头的第二层。返回真正属于表头的行数。
+    """
+    for ri in range(1, count):
+        if _is_group_row(data[ri], data[0]):
+            return ri
+    return count
+
+
 def _detect_header_count(data, header_flags=None) -> int:
     """推断表头行数
 
@@ -721,6 +758,8 @@ def _detect_header_count(data, header_flags=None) -> int:
         # 表头没覆盖到数据行的列，说明这是逐行排列的表单而不是表头
         if not _header_covers_data(data[:count], data[count:]):
             return 0
+        # 分组行（「一 | 商务」）不是表头，见 _trim_header_rows
+        count = _trim_header_rows(data, count)
         # 只有一行：按「无表头」处理（空表头 + 一行数据），
         # 否则会在拍平成表头后因没有数据行而丢掉整张表
         if len(data) == 1:
